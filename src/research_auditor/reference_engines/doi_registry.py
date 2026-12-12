@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import hashlib
 import re
 import threading
@@ -74,13 +76,23 @@ def _doi_title_similarity(left: str, right: str) -> float:
     return score
 
 
-def _year(metadata: dict) -> int | None:
-    parts = metadata.get("issued", {}).get("date-parts", [[None]])
+def _year(metadata: dict, field: str = "issued") -> int | None:
+    parts = (metadata.get(field) or {}).get("date-parts", [[None]])
     value = parts[0][0] if parts and parts[0] else None
     try:
         return int(value) if value is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _years(metadata: dict) -> set[int]:
+    """Every year a registry gives: online-first, print and issue dates differ."""
+    fields = ("issued", "published-print", "published-online", "published", "journal-issue")
+    years = {_year(metadata, field) for field in fields if field != "journal-issue"}
+    issue = metadata.get("journal-issue") or {}
+    if isinstance(issue, dict):
+        years.add(_year(issue, "published-print"))
+    return {year for year in years if year}
 
 
 def _authors(metadata: dict) -> list[str]:
@@ -160,7 +172,10 @@ class JsonRequestCache:
             )}}}
         if host == "api.crossref.org":
             message = body.get("message", {})
-            fields = ("DOI", "title", "author", "issued", "container-title", "URL", "type")
+            fields = (
+                "DOI", "title", "author", "issued", "published-print", "published-online",
+                "container-title", "URL", "type",
+            )
             if "items" in message:
                 return {"message": {"items": [
                     {key: item.get(key) for key in fields if key in item}
@@ -188,12 +203,16 @@ class JsonRequestCache:
             return
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps({"version": CACHE_VERSION, "entries": self.data}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            temporary.replace(self.path)
+            # A unique temporary file (not a fixed "<cache>.tmp" name) cannot
+            # be pre-planted as a symlink to redirect the write elsewhere.
+            handle, temporary = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=self.path.parent)
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump({"version": CACHE_VERSION, "entries": self.data}, stream, ensure_ascii=False)
+                os.replace(temporary, self.path)
+            except BaseException:
+                Path(temporary).unlink(missing_ok=True)
+                raise
             self._dirty = 0
 
 
@@ -276,7 +295,7 @@ class DoiRegistryEngine:
         parameters = {
             "query.bibliographic": entry.raw[:1500],
             "rows": "5",
-            "select": "DOI,title,author,issued,container-title,URL,type",
+            "select": "DOI,title,author,issued,published-print,published-online,container-title,URL,type",
         }
         if self.email:
             parameters["mailto"] = self.email
@@ -417,15 +436,42 @@ class DoiRegistryEngine:
                 }
                 status = 200
             elif ds_status == 404:
+                # Crossref and DataCite are two of about ten DOI agencies
+                # (mEDRA, JaLC, KISTI, CNKI ...). Ask the DOI resolver itself
+                # before calling the DOI unregistered.
+                handle_status, handle_body, handle_error = self._request(
+                    f"https://doi.org/api/handles/{urllib.parse.quote(doi, safe='/')}"
+                )
+                if handle_status == 200 and handle_body and handle_body.get("responseCode") == 1:
+                    finding = Finding(
+                        "REF009", "info", "DOI registered with another agency",
+                        f"DOI {doi} resolves at doi.org but is not held by Crossref or DataCite, so its metadata was not compared.",
+                        Location(entry.paragraph, "References"), [entry.raw],
+                        "Open the DOI link to confirm the title and year by hand.",
+                    )
+                    return [finding], ReferenceVerification(
+                        entry.paragraph, entry.raw, "REGISTERED_ELSEWHERE", "medium", "doi.org", doi=doi,
+                        url=f"https://doi.org/{doi}", evidence=["Crossref and DataCite 404; doi.org handle exists"],
+                    )
+                if handle_error or (handle_status not in {200, 404}):
+                    finding = Finding(
+                        "REF004", "info", "Reference registry could not be checked",
+                        f"DOI {doi} is not in Crossref or DataCite, and doi.org could not be reached to confirm it.",
+                        Location(entry.paragraph, "References"), suggestion="Retry; a service failure is not evidence of a false reference.",
+                    )
+                    return [finding], ReferenceVerification(
+                        entry.paragraph, entry.raw, "SERVICE_ERROR", "high", "doi.org", doi=doi,
+                        evidence=[handle_error or f"HTTP {handle_status}"],
+                    )
                 finding = Finding(
                     "REF001", "high", "DOI is not registered",
-                    f"DOI {doi} returned 404 from both Crossref and DataCite.",
+                    f"DOI {doi} returned 404 from Crossref and DataCite and is not registered at doi.org.",
                     Location(entry.paragraph, "References"), [entry.raw],
                     "Check the publisher and search the title independently before treating the reference as fabricated.",
                 )
                 return [finding], ReferenceVerification(
-                    entry.paragraph, entry.raw, "UNREGISTERED_DOI", "high", "Crossref + DataCite", doi=doi,
-                    evidence=["Both registries returned HTTP 404"],
+                    entry.paragraph, entry.raw, "UNREGISTERED_DOI", "high", "Crossref + DataCite + doi.org", doi=doi,
+                    evidence=["Crossref, DataCite and the doi.org handle API returned not found"],
                 )
 
         if error or status != 200 or not metadata:
@@ -459,7 +505,8 @@ class DoiRegistryEngine:
             )
             verification_status = "REAL_BUT_MIS_CITED"
 
-        if entry.key and actual_year and str(actual_year) != entry.key.year[:4]:
+        registry_years = _years(metadata) or ({actual_year} if actual_year else set())
+        if entry.key and registry_years and int(entry.key.year[:4]) not in registry_years:
             findings.append(
                 Finding(
                     "REF003", "medium", "Reference year differs from registry",
