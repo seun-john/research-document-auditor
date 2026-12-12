@@ -7,13 +7,16 @@ from .checks import (
     check_abbreviations,
     check_alignment,
     check_citation_integrity,
+    check_endnotes,
     check_extraction_coverage,
     check_headings,
     check_numeric_consistency,
     check_required_statements,
     check_tables_and_figures,
 )
-from .citations import bibliography_ranges, citation_data, detect_citation_style
+from .citations import (
+    bibliography_ranges, citation_data, detect_citation_style, endnote_list, note_ranges, note_references,
+)
 from .extractors import load_document
 from .models import AuditReport
 from .reference_engines.doi_registry import DoiRegistryEngine
@@ -38,22 +41,37 @@ def audit_document(
     openalex_api_key: str | None = None,
     online_workers: int = 4,
     progress=None,
+    ignore: list[str] | tuple[str, ...] = (),
 ) -> AuditReport:
     document = load_document(filename)
     selected_profile = detect_profile(document.text) if profile == "auto" else profile
+    # An auto-detected "report" only means no thesis or journal signal was
+    # found, which is usually a chapter extract; disclosure rules then do not apply.
+    disclosures_apply = not (profile == "auto" and selected_profile == "report")
     bibliography_sections = bibliography_ranges(document)
+    notes_sections = note_ranges(document)
+    # Body checks skip the bibliography and any typed Endnotes list.
+    excluded = sorted(bibliography_sections + notes_sections) or None
     citations, references, bibliography = citation_data(document, bibliography_sections)
     citation_style = detect_citation_style(document, bibliography_sections, citations)
+    endnote_refs = note_references(document, excluded)
+    endnotes = endnote_list(document, notes_sections)
 
     findings = []
     findings.extend(check_extraction_coverage(document))
-    findings.extend(check_citation_integrity(citations, references, bibliography_sections or None, citation_style))
-    findings.extend(check_numeric_consistency(document, bibliography_sections or None))
+    findings.extend(check_citation_integrity(
+        citations, references, bibliography_sections or None, citation_style,
+        has_notes=bool(endnote_refs or endnotes),
+    ))
+    if citation_style == "numeric":
+        findings.extend(check_endnotes(endnote_refs, endnotes))
+    findings.extend(check_numeric_consistency(document, excluded))
     findings.extend(check_alignment(document))
-    findings.extend(check_tables_and_figures(document, bibliography_sections or None))
-    findings.extend(check_abbreviations(document, bibliography_sections or None))
+    findings.extend(check_tables_and_figures(document, excluded))
+    findings.extend(check_abbreviations(document, excluded))
     findings.extend(check_headings(document))
-    findings.extend(check_required_statements(document, selected_profile, bibliography_sections or None))
+    if disclosures_apply:
+        findings.extend(check_required_statements(document, selected_profile, excluded))
 
     reference_verifications = []
     if online_references:
@@ -62,6 +80,14 @@ def audit_document(
             workers=online_workers, progress=progress,
         ).audit_with_results(references)
         findings.extend(reference_findings)
+
+    ignored = {code.strip().upper() for code in ignore if code.strip()}
+    if ignored:
+        findings = [
+            finding for finding in findings
+            if finding.code.upper() not in ignored
+            and not any(code.endswith("*") and finding.code.upper().startswith(code[:-1]) for code in ignored)
+        ]
 
     severity_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
     confidence_order = {"high": 0, "medium": 1, "low": 2}
@@ -87,12 +113,16 @@ def audit_document(
             if not any(start <= paragraph.index < end for start, end in bibliography_sections)
         ),
         "citation_style": citation_style,
+        "endnote_references": len(endnote_refs),
+        "endnotes_listed": len(endnotes),
         "docx_extraction_coverage": round(document.extraction_coverage, 4),
         "finding_codes": dict(Counter(finding.code for finding in findings)),
     }
     coverage = {
         "citation_bibliography_matching": (
-            "not run (numeric style detected)" if citation_style == "numeric"
+            "endnote numbers matched to the Endnotes list; author–date matching not applicable"
+            if citation_style == "numeric" and (endnote_refs or endnotes)
+            else "not run (numeric style detected)" if citation_style == "numeric"
             else "automated (author–date styles)"
         ),
         "document_extraction": f"{document.extraction_coverage:.1%} of visible DOCX text recovered",
@@ -104,6 +134,10 @@ def audit_document(
             if online_references else "not run (use --online-references)"
         ),
         "claim_to_source_support": "not automated in v0.3; requires reliable source full text",
+        "required_statements": (
+            f"checked under the {selected_profile} profile" if disclosures_apply
+            else "not run (document type not detected; pass --profile thesis or journal)"
+        ),
         "institutional_rules": "default public profile; custom NovaPoint rules are a later private layer",
     }
     # Preserve the caller's path spelling so reports generated from relative inputs remain portable.
