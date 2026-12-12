@@ -10,6 +10,8 @@ class Paragraph:
     index: int
     text: str
     style: str = ""
+    # Endnote/footnote markers removed from ``text``: (character offset, number).
+    notes: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,11 @@ class Document:
     table_text: list[str] = field(default_factory=list)
     raw_word_count: int | None = None
     extraction_coverage: float = 1.0
+    # Note text read from word/endnotes.xml, word/footnotes.xml, or Markdown
+    # ``[^n]:`` definitions, as (display number, text).
+    notes: list[tuple[int, str]] = field(default_factory=list)
+    # Paragraph count before each table, so tables can be placed in a section.
+    table_positions: list[int] = field(default_factory=list)
 
     @property
     def text(self) -> str:
