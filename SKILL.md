@@ -32,13 +32,15 @@ Lead with high-confidence findings that affect submission integrity. Keep heuris
 
 - Citation matching shows that author–year keys agree; it does not prove a reference is genuine.
 - `CIT007` means a bracketed numeric style was detected and author–date matching deliberately abstained.
+- For endnote theses (`citation_style` is `numeric`), `CIT008`–`CIT011` check endnote numbering against the Endnotes list; bibliography-to-text matching is not run, so say so rather than calling the bibliography clean.
+- A low-severity `CIT002` titled "Organisation citation not matched" usually means the organisation is listed under its full name; check before reporting it as missing.
 - `DOC001` means visible DOCX content may not have been fully extracted; treat the audit as incomplete until reviewed.
 - Numeric, alignment, abbreviation, and caption-count findings are screening signals.
 - A network failure or missing index record is not evidence of fabrication.
 - `VERIFIED` means the open metadata passed the documented title/author/year thresholds; it does not show that the source supports a claim.
 - `REAL_BUT_MIS_CITED` means a registry match was found but supplied metadata differs; review the linked record.
 - `POSSIBLE_MATCH` and `UNVERIFIED` require human searching. Neither means fabricated.
-- An `UNREGISTERED_DOI` is a strong warning only after both Crossref and DataCite return 404, and still requires an independent title/author search before a fabrication verdict.
+- An `UNREGISTERED_DOI` is a strong warning only after Crossref, DataCite and doi.org all miss, and still requires an independent title/author search before a fabrication verdict.
 - Treat retraction status as checked only when the result says `NOT_RETRACTED` or `RETRACTED`; `UNAVAILABLE` is not a clean result.
 - Never say a source supports a claim unless its full text or clearly identified abstract was actually compared with that claim.
 - State that claim-support checking is unavailable in the bundled v0.3 engine.

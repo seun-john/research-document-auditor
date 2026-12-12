@@ -8,6 +8,9 @@ This repository is the open-source engine. NovaPoint-specific templates, institu
 
 - author–date citations missing from the bibliography, including citations found in DOCX tables;
 - bibliography entries not cited in the manuscript;
+- organisation authors matched by name or abbreviation: `(Federal Ministry of Health [FMoH], 2016)`, `(FMoH, 2016)` and `Federal Ministry of Health. (2016)` are the same source, as are `(NCDC, 2021)` and `Nigeria Centre for Disease Control`; accented names such as `Ògúnṣọlá` match `Ogunsola`;
+- endnote theses: superscript numbers, Word endnotes/footnotes and Markdown `[^1]` markers are read as numbered citations and matched to the Endnotes list (numbering gaps, out-of-order numbers, numbers with no note, notes never cited, duplicate note numbers);
+- a response rate recomputed from "N questionnaires were distributed and M were returned";
 - multiple chapter-level reference sections and common headings such as `List of References`;
 - duplicate or unparseable bibliography entries;
 - contradictory sample-size and named-percentage candidates;
@@ -15,7 +18,7 @@ This repository is the open-source engine. NovaPoint-specific templates, institu
 - tables and figures not mentioned in the text, plus possible missing captions;
 - repeated abbreviations without a detected definition;
 - skipped or duplicate heading levels;
-- missing ethics, limitations, and AI-use statements;
+- missing ethics and limitations statements (thesis, journal and an explicit `--profile report`), plus an AI-use statement under the journal profile only;
 - optional live verification of DOI and non-DOI references using Crossref and DataCite;
 - DOI-linked retraction checks through OpenAlex, with explicit unavailable coverage when the service budget is exhausted.
 - DOCX extraction coverage, including visible content inside Word content controls.
@@ -66,7 +69,7 @@ research-audit manuscript.docx --format json --output audit-report.json --fail-o
 ```
 
 Supported inputs are `.docx`, `.md`, and `.txt`. The command exits `1` when it finds an issue at or above `--fail-on`, `2` for an input/runtime error, and `0` otherwise.
-Use `--min-confidence high` or `medium` to stop low-confidence heuristic findings from failing CI. Online progress is written to stderr.
+Use `--min-confidence high` or `medium` to stop low-confidence heuristic findings from failing CI. Use `--ignore CODE` (repeatable or comma-separated, `REQ_*` for a whole family) to drop rules that do not apply to an institution. `--output` refuses to overwrite the input document. Online progress is written to stderr.
 
 The optional cache stores hashed request keys, reduced public metadata fields, and expiry timestamps. It does not store manuscript text as a document, but bibliographic metadata can still be sensitive; keep cache files private and out of Git.
 
@@ -96,8 +99,10 @@ The live reference checker is an engine rather than the whole product. This lets
 
 ## Important limits
 
-- Citation matching targets APA/Harvard-style author–date citations, with or without the comma: `(Smith, 2020)` and `(Smith 2020)` both parse. Bracketed numeric styles are detected and clearly reported as unsupported instead of producing author–date mismatch findings.
-- DOCX extraction reads paragraph text, heading styles, content controls, text boxes, tables, and drawing counts. It does not yet inspect footnotes, endnotes, comments, tracked changes, or embedded citation-manager fields. A `DOC001` finding is raised when recovered text falls below 90% of the visible word tokens.
+- Citation matching targets APA/Harvard-style author–date citations, with or without the comma: `(Smith, 2020)` and `(Smith 2020)` both parse. Endnote theses (superscript numbers or Word endnotes) are checked number-to-note; author–date bibliography matching is then skipped, and whether every endnote source also appears in the bibliography is not yet checked. Bracketed `[n]` styles are detected and reported as `CIT007` (not matched).
+- When the citation style is numeric, ignore the absence of `CIT002`/`CIT003`: they are not run.
+- An organisation cited only by an abbreviation that does not spell its name (UNAIDS for Joint United Nations Programme on HIV/AIDS) is reported as a low-severity `CIT002` for a look. Writing the abbreviation in brackets after the full name in the bibliography links them.
+- DOCX extraction reads paragraph text, soft line breaks and tabs, heading styles, content controls, text boxes, tables, drawing counts, and the text of Word endnotes and footnotes. It does not yet inspect comments, tracked changes, or embedded citation-manager fields. A `DOC001` finding is raised when recovered text falls below 90% of the visible word tokens.
 - Numeric and alignment findings are deliberately labelled as heuristic candidates.
 - DOI registration proves that a DOI exists, not that a source supports a claim.
 - Claim-to-source support is not automated in v0.3. Reliable checking needs the cited source’s full text or a clearly labelled abstract-only comparison.
