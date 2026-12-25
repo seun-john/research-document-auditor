@@ -4,7 +4,7 @@ import re
 from bisect import bisect_right
 from collections import defaultdict
 
-from .citations import BibliographyRanges, CitationOccurrence, ReferenceEntry
+from .citations import _NARRATIVE, BibliographyRanges, CitationOccurrence, ReferenceEntry, _is_appendix_boundary
 from .models import Document, Finding, Location
 
 BibliographyScope = int | BibliographyRanges | None
@@ -25,11 +25,85 @@ def _body_paragraphs(document: Document, bibliography: BibliographyScope):
     ]
 
 
+def check_endnotes(
+    references: list[tuple[int, int]], notes: list[tuple[int, str, int]]
+) -> list[Finding]:
+    """Match endnote numbers in the text to the Endnotes list."""
+    findings: list[Finding] = []
+    if not references:
+        return findings
+    first_paragraph: dict[int, int] = {}
+    for number, paragraph in references:
+        first_paragraph.setdefault(number, paragraph)
+    used = list(first_paragraph)
+    missing = sorted(set(range(1, max(used) + 1)) - set(used))
+    if missing:
+        findings.append(Finding(
+            "CIT008", "medium", "Endnote numbering skips numbers",
+            f"Endnote number(s) {', '.join(map(str, missing))} never appear in the text; numbering should run 1, 2, 3 without gaps.",
+            Location(first_paragraph[min(number for number in used if number > missing[0])]),
+            [f"Numbers used in the text: {', '.join(map(str, used[:30]))}"],
+            "Renumber the endnotes so they run continuously.",
+        ))
+    out_of_order = [
+        number for position, number in enumerate(used)
+        if position and number < max(used[:position])
+    ]
+    if out_of_order:
+        findings.append(Finding(
+            "CIT008", "medium", "Endnote numbers are out of sequence",
+            f"Endnote number(s) {', '.join(map(str, out_of_order))} first appear after a higher number.",
+            Location(first_paragraph[out_of_order[0]]),
+            [f"Order in the text: {', '.join(map(str, used[:30]))}"],
+            "Renumber the endnotes in reading order.",
+        ))
+    listed: dict[int, list[tuple[str, int]]] = defaultdict(list)
+    for number, text, paragraph in notes:
+        listed[number].append((text, paragraph))
+    if not listed:
+        findings.append(Finding(
+            "CIT009", "high", "Endnotes list not found",
+            f"{len(used)} endnote number(s) are used in the text but no Endnotes or Notes list was found.",
+            Location(first_paragraph[used[0]]),
+            suggestion="Add an Endnotes section listing each numbered source.",
+            confidence="medium",
+        ))
+        return findings
+    for number in used:
+        if number not in listed:
+            findings.append(Finding(
+                "CIT009", "high", "Endnote number has no entry in the Endnotes list",
+                f"Endnote {number} is used in the text but there is no note {number} in the Endnotes list.",
+                Location(first_paragraph[number]),
+                suggestion="Add the missing note or correct the number in the text.",
+            ))
+    for number in sorted(listed):
+        if number not in first_paragraph:
+            text, paragraph = listed[number][0]
+            findings.append(Finding(
+                "CIT010", "medium", "Endnote is listed but never cited",
+                f"Note {number} is in the Endnotes list but its number does not appear in the text.",
+                Location(paragraph or None, "Endnotes"), [text[:200]],
+                "Cite the note in the text or remove it from the list.",
+            ))
+        elif len(listed[number]) > 1:
+            findings.append(Finding(
+                "CIT011", "medium", "Endnote number is listed more than once",
+                f"Note {number} appears {len(listed[number])} times in the Endnotes list.",
+                Location(listed[number][1][1] or None, "Endnotes"),
+                [text[:200] for text, _ in listed[number]],
+                "Give each note its own number.",
+            ))
+    return findings
+
+
 def check_citation_integrity(
     citations: list[CitationOccurrence], references: list[ReferenceEntry], bibliography: BibliographyScope,
-    citation_style: str = "author-date",
+    citation_style: str = "author-date", has_notes: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
+    if bibliography is None and has_notes:
+        return findings
     if bibliography is None:
         return [
             Finding(
@@ -41,6 +115,10 @@ def check_citation_integrity(
             )
         ]
 
+    if citation_style == "numeric" and has_notes:
+        # Endnote numbering is matched by check_endnotes; author-date matching
+        # would report every bibliography entry as uncited.
+        return findings
     if citation_style == "numeric":
         return [
             Finding(
@@ -66,6 +144,22 @@ def check_citation_integrity(
 
     for key in sorted(key for key in cited if not any(matches(key, reference) for reference in listed)):
         samples = [item for item in citations if item.key == key]
+        if samples[0].key.corporate:
+            # An organisation may be listed under a name the abbreviation does
+            # not spell (UNAIDS, UNICEF). Report it for a look, not as an error.
+            findings.append(
+                Finding(
+                    "CIT002",
+                    "low",
+                    "Organisation citation not matched to the bibliography",
+                    f"{samples[0].key.display()} appears in the text; no bibliography entry with that organisation name or abbreviation was found.",
+                    Location(samples[0].paragraph),
+                    [sample.raw for sample in samples[:3]],
+                    "Check that the organisation is listed under its full name, and add the abbreviation in brackets after the name to make the link explicit.",
+                    "low",
+                )
+            )
+            continue
         findings.append(
             Finding(
                 "CIT002",
@@ -145,10 +239,41 @@ def check_citation_integrity(
     return findings
 
 
+_ROMAN = re.compile(r"^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$")
+
+
+def _abbreviation_list(document: Document) -> tuple[set[int], set[str]]:
+    """Paragraphs of a "List of Abbreviations" section and the terms it defines."""
+    paragraphs: set[int] = set()
+    terms: set[str] = set()
+    for heading in document.headings:
+        if not re.search(r"abbreviation|acronym", heading.text, re.I):
+            continue
+        end = next(
+            (item.paragraph_index for item in document.headings
+             if item.paragraph_index > heading.paragraph_index and item.level <= heading.level),
+            10**9,
+        )
+        for paragraph in document.paragraphs:
+            if heading.paragraph_index <= paragraph.index < end:
+                paragraphs.add(paragraph.index)
+                match = re.match(r"^\s*([A-Za-z][A-Za-z0-9&/-]{1,9})\b", paragraph.text)
+                if match:
+                    terms.add(match.group(1))
+        for position, text in zip(document.table_positions, document.table_text):
+            if heading.paragraph_index <= position < end:
+                terms.update(re.findall(r"\b[A-Z][A-Za-z0-9-]{1,9}\b", text))
+    return paragraphs, terms
+
+
 def check_abbreviations(document: Document, bibliography: BibliographyScope) -> list[Finding]:
     body_paragraphs = []
+    listed_paragraphs, listed_terms = _abbreviation_list(document)
+    heading_indexes = {heading.paragraph_index for heading in document.headings}
     for paragraph in document.paragraphs:
         if _in_bibliography(paragraph.index, bibliography):
+            continue
+        if paragraph.index in listed_paragraphs or paragraph.index in heading_indexes:
             continue
         letters = [char for char in paragraph.text if char.isalpha()]
         uppercase_ratio = sum(char.isupper() for char in letters) / max(1, len(letters))
@@ -158,7 +283,7 @@ def check_abbreviations(document: Document, bibliography: BibliographyScope) -> 
     body = "\n".join(p.text for p in body_paragraphs)
     definitions = {
         match.group(1)
-        for match in re.finditer(r"\b[A-Za-z][A-Za-z /&-]{3,80}\s+\(([A-Z][A-Z0-9-]{1,7})\)", body)
+        for match in re.finditer(r"\b[A-Za-z][A-Za-z /&-]{3,80}\s+[(\[]([A-Z][A-Z0-9-]{1,7})[)\]]", body)
     }
     definitions.update(
         match.group(1)
@@ -185,7 +310,16 @@ def check_abbreviations(document: Document, bibliography: BibliographyScope) -> 
         boundaries.append(running)
         running += len(paragraph.text) + 1
 
-    undefined = sorted(token for token, count in counts.items() if token not in definitions | ignored and count >= 2)
+    definitions |= listed_terms
+
+    def exempt(token: str) -> bool:
+        # Hypothesis labels (H01, H1) and Roman numerals (II, IV) are not abbreviations.
+        return bool(re.fullmatch(r"H0?\d{1,2}[a-z]?", token, re.I) or _ROMAN.match(token))
+
+    undefined = sorted(
+        token for token, count in counts.items()
+        if token not in definitions | ignored and count >= 2 and not exempt(token)
+    )
     findings: list[Finding] = []
     for token in undefined:
         position = bisect_right(boundaries, first_offset[token]) - 1
@@ -251,9 +385,24 @@ def check_headings(document: Document) -> list[Finding]:
     return findings
 
 
+def _appendix_start(document: Document) -> int:
+    """Index of the first appendix label, or a number past the end."""
+    headings = {heading.paragraph_index for heading in document.headings}
+    for paragraph in document.paragraphs:
+        if _is_appendix_boundary(paragraph.text) and (
+            paragraph.index in headings or len(paragraph.text.split()) <= 8
+        ):
+            return paragraph.index
+    return 10**9
+
+
 def check_tables_and_figures(document: Document, bibliography: BibliographyScope) -> list[Finding]:
     findings: list[Finding] = []
-    body_paragraphs = _body_paragraphs(document, bibliography)
+    appendix = _appendix_start(document)
+    abbreviation_paragraphs, _ = _abbreviation_list(document)
+    body_paragraphs = [
+        paragraph for paragraph in _body_paragraphs(document, bibliography) if paragraph.index < appendix
+    ]
     caption_re = re.compile(r"^(Table|Figure)\s+([A-Za-z]?\d+(?:\.\d+)*)\b", re.I)
     captions: list[tuple[str, str, int, str]] = []
     for paragraph in body_paragraphs:
@@ -279,13 +428,22 @@ def check_tables_and_figures(document: Document, bibliography: BibliographyScope
             )
 
     table_captions = sum(1 for kind, *_ in captions if kind == "Table")
-    if document.table_count > table_captions:
+    # Questionnaire tables in an appendix and a tabulated list of
+    # abbreviations are not research tables and carry no caption.
+    if document.table_positions:
+        body_tables = sum(
+            1 for position in document.table_positions
+            if position < appendix and position not in abbreviation_paragraphs
+        )
+    else:
+        body_tables = document.table_count
+    if body_tables > table_captions:
         findings.append(
             Finding(
                 "VIS002",
                 "medium",
                 "Possible table without a caption",
-                f"The DOCX contains {document.table_count} table(s) but only {table_captions} table caption(s) were detected.",
+                f"The DOCX contains {body_tables} table(s) before the appendices but only {table_captions} table caption(s) were detected.",
                 suggestion="Add a numbered caption to every data table; exclude layout tables in a custom profile.",
                 confidence="medium",
             )
@@ -338,8 +496,14 @@ def check_numeric_consistency(document: Document, bibliography: BibliographyScop
     )
     metric_values: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     for paragraph in body:
-        for match in metric_pattern.finditer(paragraph.text):
-            metric_values[match.group(1).casefold()][match.group(2)].append(paragraph.index)
+        for start, end, sentence in _sentences(paragraph.text):
+            # A value quoted from another study is not this study's result,
+            # unless the sentence says it is ("72.1% in this study ...").
+            cited = _sentence_is_cited(sentence) or any(start <= offset <= end for offset, _ in paragraph.notes)
+            if cited and not _OWN_STUDY.search(sentence):
+                continue
+            for match in metric_pattern.finditer(sentence):
+                metric_values[match.group(1).casefold()][match.group(2)].append(paragraph.index)
     for metric, values in metric_values.items():
         if len(values) > 1:
             findings.append(
@@ -353,7 +517,58 @@ def check_numeric_consistency(document: Document, bibliography: BibliographyScop
                     confidence="medium",
                 )
             )
+
+    # Response rate recomputed from "N questionnaires were distributed and M
+    # were returned ... response rate of X%".
+    for paragraph in body:
+        for match in _RESPONSE.finditer(paragraph.text):
+            distributed = int(match.group(1).replace(",", ""))
+            returned = int(match.group(2).replace(",", ""))
+            if not distributed:
+                continue
+            rate = _RATE.match(paragraph.text[match.end():])
+            reported = float(rate.group(1)) if rate else None
+            expected = returned / distributed * 100
+            decimals = len(rate.group(1).partition(".")[2]) if rate else 0
+            tolerance = 0.5 * 10 ** -decimals + 0.05
+            if returned > distributed or (reported is not None and abs(reported - expected) > tolerance):
+                findings.append(Finding(
+                    "NUM003", "medium", "Response rate does not match the counts",
+                    f"{returned} of {distributed} is {expected:.1f}%"
+                    + (f", but the text reports {reported:g}%." if reported is not None else ", which is more than all of them."),
+                    Location(paragraph.index), [match.group(0) + (rate.group(0) if rate else "")],
+                    "Recompute the response rate from the numbers distributed and returned.",
+                ))
     return findings
+
+
+_OWN_STUDY = re.compile(r"\b(?:this|the present|the current|our) (?:study|survey|research|sample)\b", re.I)
+_RESPONSE = re.compile(
+    r"(\d[\d,]*)\s+(?:copies\s+of\s+(?:the\s+)?)?(?:questionnaires?|copies|surveys?|forms?|instruments?)\s+"
+    r"(?:were|was)\s+(?:distributed|administered|issued|given\s+out|sent\s+out|shared)\b"
+    r"[^.]{0,80}?\b(\d[\d,]*)\s+(?:\w+\s+){0,3}?(?:were|was)\s+(?:returned|retrieved|completed|collected|recovered|valid)",
+    re.I,
+)
+_RATE = re.compile(r"^(?:[^.]|\.\d){0,100}?response\s+rate\s+(?:of|was|is|=)?\s*(\d+(?:\.\d+)?)\s*%", re.I)
+
+
+def _sentences(text: str):
+    """Yield (start, end, sentence) without splitting decimals or "et al."."""
+    start = 0
+    for match in re.finditer(r"(?<=[.!?])\s+(?=[A-Z“\"])", text):
+        if re.search(r"\bet al\.$|\b[A-Z]\.$", text[start:match.start()]):
+            continue
+        yield start, match.start(), text[start:match.start()]
+        start = match.end()
+    yield start, len(text), text[start:]
+
+
+def _sentence_is_cited(sentence: str) -> bool:
+    if re.search(r"\([^()]*[A-Z][^()]*\b(?:19|20)\d{2}[a-z]?[^()]*\)", sentence):
+        return True
+    if re.search(r"\[\s*\d+(?:\s*[,;–-]\s*\d+)*\s*\]", sentence):
+        return True
+    return bool(_NARRATIVE.search(sentence))
 
 
 def _section_items(document: Document, terms: tuple[str, ...]) -> list[tuple[int, str]]:
@@ -465,6 +680,10 @@ def check_required_statements(
         ),
     }
     severity = {"ethics": "medium", "limitations": "medium", "ai_use": "low"}
+    # Most universities (including LCU) do not ask for an AI-use statement in a
+    # thesis; journals increasingly do.
+    if profile != "journal":
+        requirements.pop("ai_use")
     output = []
     for key, (pattern, label) in requirements.items():
         heading_patterns = {

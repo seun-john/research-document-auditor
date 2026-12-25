@@ -107,12 +107,14 @@ class AuditRegressionTests(unittest.TestCase):
     def test_required_section_heading_counts_but_incidental_word_does_not(self):
         report = audit_markdown(
             "# Literature Review\nPrior studies discuss limitations generally.\n"
-            "# References\nSmith, J. (2020). Study. Journal.\n"
+            "# References\nSmith, J. (2020). Study. Journal.\n",
+            profile="thesis",
         )
         self.assertIn("REQ_LIMITATIONS", {item.code for item in report.findings})
         with_heading = audit_markdown(
             "# Limitations\nThe available data constrained interpretation.\n"
-            "# References\nSmith, J. (2020). Study. Journal.\n"
+            "# References\nSmith, J. (2020). Study. Journal.\n",
+            profile="thesis",
         )
         self.assertNotIn("REQ_LIMITATIONS", {item.code for item in with_heading.findings})
 

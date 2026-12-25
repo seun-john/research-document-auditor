@@ -24,6 +24,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--openalex-api-key", help="optional OpenAlex key for a larger free daily API budget")
     parser.add_argument("--online-workers", type=int, default=4, help="bounded concurrent reference lookups (default: 4)")
     parser.add_argument("--fail-on", choices=("none", "high", "medium", "low", "info"), default="high")
+    parser.add_argument(
+        "--ignore", action="append", default=[], metavar="CODE",
+        help="drop findings with this code (repeatable or comma-separated; REQ_* drops a family)",
+    )
     parser.add_argument("--min-confidence", choices=("high", "medium", "low"), default="low", help="minimum confidence considered by --fail-on")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
@@ -34,6 +38,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.online_workers < 1 or args.online_workers > 16:
         print("research-audit: error: --online-workers must be between 1 and 16", file=sys.stderr)
         return 2
+
+    if args.output:
+        output = Path(args.output).expanduser().resolve()
+        source = Path(args.document).expanduser().resolve()
+        if output == source or (output.exists() and source.exists() and output.samefile(source)):
+            print("research-audit: error: --output must not be the input document", file=sys.stderr)
+            return 2
 
     def progress(completed, total, entry):
         print(f"Checked reference {completed}/{total}: {entry.raw[:70]}", file=sys.stderr)
@@ -48,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
             openalex_api_key=args.openalex_api_key,
             online_workers=args.online_workers,
             progress=progress if args.online_references else None,
+            ignore=[code for value in args.ignore for code in value.split(",")],
         )
     except (OSError, ValueError) as exc:
         print(f"research-audit: error: {exc}", file=sys.stderr)

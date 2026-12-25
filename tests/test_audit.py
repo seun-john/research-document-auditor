@@ -115,7 +115,9 @@ class AuditTests(unittest.TestCase):
         codes = {finding.code for finding in report.findings}
         self.assertTrue({"CIT002", "CIT003", "NUM001", "NUM002", "VIS001"}.issubset(codes))
         self.assertIn("REQ_ETHICS", codes)
-        self.assertIn("REQ_AI_USE", codes)
+        # An AI-use statement is only required under the journal profile.
+        self.assertNotIn("REQ_AI_USE", codes)
+        self.assertIn("REQ_AI_USE", {f.code for f in audit_document(FIXTURE, profile="journal").findings})
         self.assertNotIn("REQ_LIMITATIONS", codes)
         numeric_evidence = {
             finding.code: finding.evidence for finding in report.findings if finding.code.startswith("NUM")
@@ -153,11 +155,12 @@ class AuditTests(unittest.TestCase):
 
     @patch("research_auditor.reference_engines.doi_registry._get_json")
     def test_unregistered_doi_requires_two_registry_misses(self, get_json):
-        get_json.side_effect = [(404, None, None), (404, None, None)]
+        # Crossref, DataCite and then the doi.org handle API must all miss.
+        get_json.side_effect = [(404, None, None), (404, None, None), (404, None, None)]
         entry = ReferenceEntry(CitationKey("smith", "2020"), 8, "Smith (2020). A title. doi:10.9999/missing", "10.9999/missing")
         findings = DoiRegistryEngine().audit([entry])
         self.assertEqual([finding.code for finding in findings], ["REF001"])
-        self.assertEqual(get_json.call_count, 2)
+        self.assertEqual(get_json.call_count, 3)
 
     @patch("research_auditor.reference_engines.doi_registry._get_json")
     def test_doi_metadata_and_retraction_findings(self, get_json):
